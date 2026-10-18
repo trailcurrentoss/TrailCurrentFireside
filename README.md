@@ -27,6 +27,7 @@ MQTT.
   - GPS, energy, and air quality monitoring via MQTT subscriptions
   - Battery status via MQTT (from Solstice) **and** on-board battery telemetry via ADC divider
   - Alarm and TTS audio notifications
+  - Push-to-talk voice assistant via Peregrine, configured automatically by Headwaters
   - Color theme switching (light/dark)
   - Screen brightness and timeout controls
   - NVS-persisted user settings (theme, brightness, timeout, WiFi + MQTT credentials)
@@ -107,7 +108,7 @@ Light commands are published to `local/lights/{id}/command`.
 │   ├── button_config/                           #   Configurable UI button metadata (icon, label, MQTT topic)
 │   ├── fireside_config/                         #   NVS-backed device configuration
 │   ├── mqtt_client/                             #   MQTT client with TLS + JSON dispatch
-│   ├── peregrine_voice/                         #   Voice input pipeline (ES7210 ADC + wake-word)
+│   ├── peregrine_voice/                         #   Push-to-talk client for Peregrine /api/voice
 │   └── wifi_setup/                              #   WiFi setup wizard + NVS-backed credentials
 ├── main/                                        # Application source
 │   ├── main.c                                   #   Waveshare BSP bring-up + boot orchestration
@@ -119,7 +120,6 @@ Light commands are published to `local/lights/{id}/command`.
 │   ├── audio_assets.c                           #   Embedded PCM for TTS phrases (see DOCS/AUDIO_PHRASES.md)
 │   ├── battery.c                                #   Local battery telemetry — ADC divider on GPIO 20
 │   ├── perf.c                                   #   Perf probes
-│   ├── sd_config.c                              #   MicroSD-based config import (optional)
 │   ├── wifi_health.c                            #   C6 heartbeat / auto-restart
 │   ├── mqtt_vars.h                              #   MQTT variable declarations
 │   └── ui/                                      #   EEZ Studio generated UI code (do NOT edit)
@@ -129,6 +129,31 @@ Light commands are published to `local/lights/{id}/command`.
 ├── partitions.csv                               # Flash partition layout (8M factory app + 2M spiffs)
 └── LICENSE                                      # MIT License
 ```
+
+## Voice (Peregrine)
+
+The TALK button on the home screen sends what you say to Peregrine and plays
+its spoken reply. There is nothing to set up on the display itself.
+Headwaters publishes Peregrine's URL and CA certificate, retained, on
+
+```
+local/config/fireside/<hostname>/services
+{ "peregrine": { "url": "https://peregrine.local", "ca": "-----BEGIN CERTIFICATE-----..." } }
+```
+
+These are the same URL and CA Headwaters uses for Overlook's chat. They are
+republished whenever module config or the Peregrine settings are saved, so
+once Peregrine is set up in Headwaters (**Settings → Voice Assistant**) and this
+Fireside is added under **Settings → Network & Modules**, voice works. Fireside
+keeps the last values in NVS, so voice is available straight after a reboot,
+before the broker reconnects.
+
+The TALK button is hidden while there is no Peregrine URL, or when an
+`https://` URL arrives without a CA. Fireside verifies Peregrine's
+certificate against the CA, hostname included, so the URL must keep the
+hostname (`peregrine.local`) rather than an IP address. The upload goes to
+Peregrine's HTTPS `/api/voice` endpoint and needs no bearer token. A
+Peregrine that answers `404` there predates HTTPS voice and needs updating.
 
 ## GUI Editing
 

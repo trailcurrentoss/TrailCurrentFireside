@@ -1813,11 +1813,18 @@ void init_ptt_glow(void) {
 #endif
 }
 
-/* Show or hide the PageHome TALK button based on whether the microSD card
- * supplied a Peregrine URL + token. Called once from app_main immediately
- * after sd_config_load(), before the first flush, so the button never
- * flashes into view on a card-less boot. */
-void apply_ptt_availability(bool available) {
+/* Hand the Peregrine URL + CA that Headwaters published (stored in
+ * fireside_config) to the voice client, and show the PageHome TALK button
+ * only while there is a Peregrine to talk to. Caller holds the LVGL lock.
+ *
+ * Called from app_main before the first flush with whatever NVS held from
+ * the last session, so the button never flashes into view on a display
+ * Headwaters has not set up; and from mqtt_client.c whenever Headwaters
+ * publishes a change to local/config/fireside/<hostname>/services. */
+void peregrine_services_changed(void) {
+    peregrine_voice_configure(fireside_config_peregrine_url(),
+                              fireside_config_peregrine_ca());
+    bool available = peregrine_voice_is_configured();
 #if __has_include("ui/screens.h")
     if (!objects.home_ptt_btn) return;
     if (available) {
@@ -1825,10 +1832,8 @@ void apply_ptt_availability(bool available) {
     } else {
         lv_obj_add_flag(objects.home_ptt_btn, LV_OBJ_FLAG_HIDDEN);
     }
-    ESP_LOGI(TAG, "TALK button %s (Peregrine SD config %s)",
-             available ? "visible" : "hidden",
-             available ? "found" : "missing");
-#else
-    (void)available;
 #endif
+    ESP_LOGI(TAG, "TALK button %s (Peregrine %s)",
+             available ? "visible" : "hidden",
+             available ? "set up in Headwaters" : "not set up in Headwaters");
 }

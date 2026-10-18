@@ -32,10 +32,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 
 #include "sdkconfig.h"
@@ -54,25 +56,18 @@ extern void audio_play_stream_end(void);
 
 static const char *TAG = "PRG_VOICE";
 
-/* Compile-time Kconfig defaults. These seed the runtime buffers below;
- * peregrine_voice_set_url / _set_token override them at boot (main/sd_config.c
- * loads /sdcard/environment.conf and calls the setters). */
-#ifndef CONFIG_PEREGRINE_URL
-#define CONFIG_PEREGRINE_URL "http://peregrine.local:8081"
-#endif
-#ifndef CONFIG_PEREGRINE_VOICE_TOKEN
-#define CONFIG_PEREGRINE_VOICE_TOKEN ""
-#endif
 #ifndef CONFIG_PEREGRINE_HTTP_TIMEOUT_MS
 #define CONFIG_PEREGRINE_HTTP_TIMEOUT_MS 60000
 #endif
 
-/* Sized generously: URLs typically ~40 chars, tokens are 64-hex + terminator. */
-#define PRG_URL_MAX   128
-#define PRG_TOKEN_MAX 128
+/* Set by peregrine_voice_configure() from what Headwaters publishes; empty
+ * until then. The CA is a PSRAM copy, NULL when there is none. Both are
+ * guarded by s_cfg_mtx and snapshotted at the start of each request. */
+#define PRG_URL_MAX   129
 
-static char s_url[PRG_URL_MAX]     = CONFIG_PEREGRINE_URL;
-static char s_token[PRG_TOKEN_MAX] = CONFIG_PEREGRINE_VOICE_TOKEN;
+static SemaphoreHandle_t s_cfg_mtx;
+static char              s_url[PRG_URL_MAX];
+static char             *s_ca;
 
 #define PATH_VOICE      "/api/voice"
 
@@ -144,20 +139,49 @@ static void run_job(const prg_job_t *job) {
         return;
     }
 
-    /* No token configured -> mic-only smoke test. Log the capture size
-     * so bench users can confirm the mic path works before wiring the
-     * server. */
-    if (s_token[0] == '\0') {
-        ESP_LOGW(TAG, "PEREGRINE_VOICE_TOKEN empty — captured %u bytes, "
-                      "skipping /api/voice request",
+    /* A private copy of the URL and CA for the life of this request:
+     * Headwaters can republish (and configure() free the old CA) at any
+     * moment. */
+    char url[PRG_URL_MAX + 16];
+    char *ca = NULL;
+    bool have_ca;
+    xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
+    snprintf(url, sizeof(url), "%s%s", s_url, PATH_VOICE);
+    have_ca = s_ca != NULL;
+    if (have_ca) {
+        size_t n = strlen(s_ca) + 1;
+        ca = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (ca) memcpy(ca, s_ca, n);
+    }
+    bool have_url = s_url[0] != '\0';
+    xSemaphoreGive(s_cfg_mtx);
+
+    if (!have_url) {
+        ESP_LOGW(TAG, "Peregrine not set up in Headwaters — captured %u "
+                      "bytes, nothing to send them to",
                  (unsigned)job->byte_len);
         s_state = PRG_VOICE_IDLE;
         return;
     }
+    if (have_ca && !ca) {
+        ESP_LOGE(TAG, "out of memory copying Peregrine CA");
+        s_state = PRG_VOICE_ERROR;
+        return;
+    }
+    /* sdkconfig.defaults sets CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY for
+     * the broker's self-signed certificate, and with it esp-tls connects to
+     * an https:// URL given no CA WITHOUT verifying anything, and says
+     * nothing. So an https:// request never goes out without one. */
+    if (strncmp(url, "https://", 8) == 0 && !ca) {
+        ESP_LOGW(TAG, "%s has no CA from Headwaters — not sending", url);
+        s_state = PRG_VOICE_ERROR;
+        return;
+    }
 
-    char url[PRG_URL_MAX + 32];
-    snprintf(url, sizeof(url), "%s%s", s_url, PATH_VOICE);
-
+    /* For https:// the server certificate is verified against Peregrine's
+     * CA, name included, which is why the URL keeps the hostname
+     * (peregrine.local) rather than an address. mbedTLS allocates in PSRAM
+     * (CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC), beside the broker's session. */
     esp_http_client_config_t cfg = {
         .url        = url,
         .method     = HTTP_METHOD_POST,
@@ -165,17 +189,16 @@ static void run_job(const prg_job_t *job) {
         /* Streaming response — don't buffer the whole body in the client. */
         .buffer_size     = RESP_CHUNK_BYTES,
         .buffer_size_tx  = 1024,
+        .cert_pem        = ca,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (!c) {
         ESP_LOGE(TAG, "esp_http_client_init failed");
+        heap_caps_free(ca);
         s_state = PRG_VOICE_ERROR;
         return;
     }
     esp_http_client_set_header(c, "Content-Type", "audio/wav");
-    char auth[PRG_TOKEN_MAX + 16];
-    snprintf(auth, sizeof(auth), "Bearer %s", s_token);
-    esp_http_client_set_header(c, "Authorization", auth);
 
     /* Upload */
     s_state = PRG_VOICE_UPLOADING;
@@ -186,8 +209,11 @@ static void run_job(const prg_job_t *job) {
     const int64_t t_open = esp_timer_get_time();
     esp_err_t err = esp_http_client_open(c, (int)(WAV_HDR_LEN + job->byte_len));
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "http open failed: %s", esp_err_to_name(err));
+        /* A TLS verification failure lands here too; esp-tls has already
+         * logged the reason. */
+        ESP_LOGE(TAG, "http open %s failed: %s", url, esp_err_to_name(err));
         esp_http_client_cleanup(c);
+        heap_caps_free(ca);
         s_state = PRG_VOICE_ERROR;
         return;
     }
@@ -219,7 +245,10 @@ static void run_job(const prg_job_t *job) {
     (void)headers_len;
     int status = esp_http_client_get_status_code(c);
     if (status != 200) {
-        ESP_LOGW(TAG, "peregrine returned HTTP %d", status);
+        /* 404: a Peregrine from before /api/voice moved onto its HTTPS
+         * listener — it needs a deploy, not a setting. */
+        ESP_LOGW(TAG, "peregrine returned HTTP %d%s", status,
+                 status == 404 ? " — Peregrine needs updating" : "");
         goto out_close;
     }
 
@@ -267,6 +296,7 @@ static void run_job(const prg_job_t *job) {
 out_close:
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
+    heap_caps_free(ca);
     s_state = PRG_VOICE_IDLE;
 }
 
@@ -282,6 +312,7 @@ static void worker_task(void *pv) {
 
 void peregrine_voice_init(void) {
     if (s_worker) return;
+    if (!s_cfg_mtx) s_cfg_mtx = xSemaphoreCreateMutex();
     s_job_q = xQueueCreate(1, sizeof(prg_job_t));
     if (!s_job_q) {
         ESP_LOGE(TAG, "job queue create failed");
@@ -295,25 +326,48 @@ void peregrine_voice_init(void) {
         ESP_LOGE(TAG, "worker task create failed");
         return;
     }
-    ESP_LOGI(TAG, "ready — url=%s token=%s",
-             s_url,
-             s_token[0] ? "set" : "(empty — capture-only)");
+    ESP_LOGI(TAG, "ready");
 }
 
-void peregrine_voice_set_url(const char *url) {
-    if (!url || !*url) {
-        strlcpy(s_url, CONFIG_PEREGRINE_URL, sizeof(s_url));
-    } else {
-        strlcpy(s_url, url, sizeof(s_url));
+void peregrine_voice_configure(const char *url, const char *ca_pem) {
+    if (!s_cfg_mtx) s_cfg_mtx = xSemaphoreCreateMutex();
+    if (!url)    url    = "";
+    if (!ca_pem) ca_pem = "";
+
+    char *ca = NULL;
+    if (ca_pem[0]) {
+        size_t n = strlen(ca_pem) + 1;
+        ca = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (ca) {
+            memcpy(ca, ca_pem, n);
+        } else {
+            ESP_LOGE(TAG, "out of memory storing Peregrine CA");
+        }
     }
-    ESP_LOGI(TAG, "url set to %s", s_url);
+
+    xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
+    strlcpy(s_url, url, sizeof(s_url));
+    /* No trailing slash: PATH_VOICE is appended. */
+    size_t n = strlen(s_url);
+    while (n && s_url[n - 1] == '/') s_url[--n] = '\0';
+    char *old = s_ca;
+    s_ca = ca;
+    xSemaphoreGive(s_cfg_mtx);
+    heap_caps_free(old);
+
+    ESP_LOGI(TAG, "configured: %s (CA %u B)%s",
+             s_url[0] ? s_url : "(not set up)",
+             (unsigned)strlen(ca_pem),
+             peregrine_voice_is_configured() ? "" : " — voice unavailable");
 }
 
-void peregrine_voice_set_token(const char *token) {
-    if (!token) token = "";
-    strlcpy(s_token, token, sizeof(s_token));
-    ESP_LOGI(TAG, "token %s",
-             s_token[0] ? "set" : "cleared (capture-only)");
+bool peregrine_voice_is_configured(void) {
+    if (!s_cfg_mtx) return false;
+    xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
+    bool ok = s_url[0] != '\0' &&
+              (strncmp(s_url, "https://", 8) != 0 || s_ca != NULL);
+    xSemaphoreGive(s_cfg_mtx);
+    return ok;
 }
 
 void peregrine_voice_press(void) {

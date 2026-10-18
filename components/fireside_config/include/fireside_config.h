@@ -64,6 +64,39 @@ esp_err_t fireside_config_clear_wifi(void);
 /* Erase MQTT config. */
 esp_err_t fireside_config_clear_mqtt(void);
 
+/*
+ * Peregrine voice service — handed out by Headwaters, never entered here.
+ *
+ * Arrives retained on local/config/fireside/<hostname>/services (see
+ * mqtt_client.c) and is kept in NVS so push-to-talk works from the first
+ * second after a reboot rather than after the broker has redelivered.
+ *
+ *   url  "https://peregrine.local", no trailing slash — the same URL
+ *        Headwaters itself uses to reach Peregrine. Empty means voice is
+ *        not set up.
+ *   ca   Peregrine's CA certificate, PEM. The voice client verifies
+ *        Peregrine's HTTPS certificate against it; there is no separate
+ *        voice credential. Empty for an http:// URL or when Headwaters has
+ *        no CA uploaded.
+ *
+ * The CA is up to FIRESIDE_CFG_CA_MAX bytes, so it lives in PSRAM rather
+ * than in fireside_config_t.
+ */
+#define FIRESIDE_CFG_URL_MAX   129   /* 128 + NUL */
+#define FIRESIDE_CFG_CA_MAX    2048  /* PEM incl. NUL; 2048-bit RSA or EC CA */
+
+/* Current values. Never NULL; "" when unset. Valid until the next
+ * fireside_config_set_peregrine(), so copy them out rather than hold them. */
+const char *fireside_config_peregrine_url(void);
+const char *fireside_config_peregrine_ca(void);
+
+/* Store both. NULL is treated as "". Writes flash only when something
+ * changed, so the retained redelivery on every reconnect costs nothing.
+ * *changed (optional) reports whether it did. ESP_ERR_INVALID_SIZE when
+ * either value does not fit. */
+esp_err_t fireside_config_set_peregrine(const char *url, const char *ca,
+                                        bool *changed);
+
 #ifdef __cplusplus
 }
 #endif

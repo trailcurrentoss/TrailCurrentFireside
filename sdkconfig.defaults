@@ -167,10 +167,3 @@ CONFIG_BSP_LCD_DPI_BUFFER_NUMS=2
 #     the local MQTT + HTTP traffic this device does.
 CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=12
 CONFIG_ESP_HOSTED_SDIO_RX_Q_SIZE=12
-
-# --- FATFS long file names — required so we can fopen("/sdcard/environment.conf")
-#     by its real name. Without LFN, FATFS reports the DOS 8.3 short name
-#     (ENVIRO~1.CON) and the open fails.
-CONFIG_FATFS_LFN_HEAP=y
-CONFIG_FATFS_MAX_LFN=255
-CONFIG_FATFS_API_ENCODING_UTF_8=y

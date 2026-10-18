@@ -6,7 +6,7 @@
 # the export runs — before that, the __has_include guards in main.c and
 # other files collapse the UI symbols to placeholders so the project still
 # links to a boot-clean state.
-file(GLOB UI_FONT_SRCS "wifi_health.c" "audio.c" "main.c" "actions.c" "sd_config.c" "vars.c" "ui/ui_font_*.c")
+file(GLOB UI_FONT_SRCS "wifi_health.c" "audio.c" "main.c" "actions.c" "vars.c" "ui/ui_font_*.c")
 file(GLOB UI_IMAGE_SRCS "ui/ui_image_*.c")
 file(GLOB UI_CORE_SRCS "ui/screens.c" "ui/styles.c" "ui/images.c" "ui/ui.c")
 
@@ -22,7 +22,6 @@ idf_component_register(
         battery.c
         perf.c
         wifi_health.c
-        sd_config.c
         discovery.c
         ${UI_CORE_SRCS}
         ${UI_FONT_SRCS}
@@ -64,10 +63,6 @@ idf_component_register(
         # ADC driver used by battery.c (voltage divider on GPIO 20).
         esp_adc
         esp_driver_gpio
-        # FATFS + SDMMC — sd_config.c reads /sdcard/environment.conf via
-        # bsp_sdcard_mount (Waveshare BSP wraps esp_vfs_fat_sdmmc_mount).
-        fatfs
-        sdmmc
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE

@@ -29,8 +29,7 @@
  * NB: we do NOT acquire the LDO channels ourselves — bsp_display_new()
  * acquires LDO channel 3 for the DSI PHY internally
  * (BSP_MIPI_DSI_PHY_PWR_LDO_CHAN). LDO 4 is used by the SD card path
- * (bsp_sdcard_mount) if we ever call it; not needed for display
- * bring-up.
+ * (bsp_sdcard_mount), which nothing here calls.
  */
 
 #include "freertos/FreeRTOS.h"
@@ -61,7 +60,6 @@
 #include "button_config.h"
 #include "wifi_health.h"
 #include "peregrine_voice.h"
-#include "sd_config.h"
 #include "discovery.h"
 
 #if __has_include("ui/screens.h")
@@ -214,16 +212,15 @@ void app_main(void) {
              * action_ptt_pressed / action_ptt_released. Safe to call
              * after audio_init since it uses the same BSP codec paths. */
             peregrine_voice_init();
-            /* Overlay Peregrine URL + token from /sdcard/environment.conf
-             * on top of the Kconfig defaults. Silently no-ops when the SD
-             * card isn't present or the file isn't there. */
-            sd_config_load();
-            /* No card / no Peregrine keys -> nothing for push-to-talk to
-             * talk to, so the PageHome TALK button stays hidden rather
-             * than sitting there dead. Still inside the display lock and
-             * before the first flush, so it never flashes into view. */
-            extern void apply_ptt_availability(bool available);
-            apply_ptt_availability(sd_config_peregrine_present());
+            /* Peregrine's URL + CA as Headwaters last published them
+             * (kept in NVS by fireside_config). Nothing set up -> nothing
+             * for push-to-talk to talk to, so the PageHome TALK button
+             * stays hidden rather than sitting there dead. Still inside the
+             * display lock and before the first flush, so it never flashes
+             * into view. mqtt_client.c calls this again when Headwaters
+             * publishes a change. */
+            extern void peregrine_services_changed(void);
+            peregrine_services_changed();
             /* Pulsating "thinking" ring while an utterance is in flight. */
             extern void init_ptt_glow(void);
             init_ptt_glow();

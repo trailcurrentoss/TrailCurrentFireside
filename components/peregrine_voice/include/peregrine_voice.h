@@ -16,16 +16,19 @@
  *        - audio_mic_capture_stop() -> captured PCM
  *        - Spawn worker task that:
  *            a. Wraps the PCM in a WAV header
- *            b. HTTP POSTs to `${PEREGRINE_URL}/api/voice`
- *               with `Authorization: Bearer ${PEREGRINE_VOICE_TOKEN}`
+ *            b. HTTPS POSTs it to `<url>/api/voice` — Peregrine's main
+ *               listener, the one Overlook's chat uses — verifying the
+ *               server against Peregrine's CA
  *            c. Streams the WAV response body straight into
  *               audio_play_stream_write()
  *
  *   3. Reply finishes / errors -> state = IDLE
  *
- * Config is compile-time via Kconfig (component config → Peregrine Voice
- * Terminal). Leave the token empty to disable the request (button still
- * captures locally, useful for testing the mic path without a server).
+ * The URL and CA are not entered on the device. Headwaters publishes them
+ * retained on local/config/fireside/<hostname>/services — the same two
+ * things it uses to reach Peregrine itself — and main/ hands them to
+ * peregrine_voice_configure(). There is no bearer token: that belongs to
+ * Peregrine's legacy plain-HTTP voice port, which this client no longer uses.
  */
 
 #include <stdbool.h>
@@ -60,15 +63,15 @@ void peregrine_voice_release(void);
  * upload progress. Cheap; a single read of a volatile enum. */
 peregrine_voice_state_t peregrine_voice_get_state(void);
 
-/* Override the Peregrine base URL at runtime. Passing NULL or "" reverts
- * to the compile-time default. Safe to call from any task, at any time —
- * the value is snapshotted at the start of each request. */
-void peregrine_voice_set_url(const char *url);
+/* Set Peregrine's base URL (no trailing slash; "/api/voice" is appended)
+ * and its CA certificate, PEM. Either may be NULL or "". Safe to call from
+ * any task, at any time — each request snapshots both when it starts, so a
+ * republish mid-utterance cannot pull the CA out from under it. */
+void peregrine_voice_configure(const char *url, const char *ca_pem);
 
-/* Override the bearer token at runtime. Passing NULL or "" disables the
- * upload (button still captures locally). Boot-time SD-card config
- * (main/sd_config.c) is the standard caller. */
-void peregrine_voice_set_token(const char *token);
+/* True when a request can actually go out: a URL is set, and an https://
+ * URL also has its CA. The TALK button is shown only while this holds. */
+bool peregrine_voice_is_configured(void);
 
 #ifdef __cplusplus
 }

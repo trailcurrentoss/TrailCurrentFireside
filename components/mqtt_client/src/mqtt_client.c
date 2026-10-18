@@ -222,6 +222,121 @@ static void process_message(const char *topic, const char *payload, int length);
 static void mqtt_dispatch_task_start(void);
 static void process_gnss_mode(int mode);
 
+/* --- Services, from Headwaters ---------------------------------------------
+ *
+ * Headwaters publishes, retained, on a per-device topic:
+ *
+ *     local/config/fireside/<hostname>/services
+ *     { "peregrine": { "url": "https://peregrine.local", "ca": "-----BEGIN..." } }
+ *
+ * `peregrine` is exactly what Headwaters uses to reach Peregrine itself, so
+ * setting Peregrine up in Headwaters is all push-to-talk needs: nothing is
+ * entered or copied onto this display. It is republished whenever module
+ * config or the Peregrine settings are saved, and redelivered on every
+ * connect. A missing `peregrine` block — `{}` — clears it: this topic is the
+ * authority.
+ *
+ * NOT through s_incoming_queue. A 2048-bit RSA CA alone is ~1.4 KB once
+ * JSON-escaped, over both the 512-byte queue slot and the 1024-byte esp-mqtt
+ * buffer, so esp-mqtt delivers it as several MQTT_EVENT_DATA fragments.
+ * This one topic is reassembled into a PSRAM buffer and applied here on the
+ * MQTT task; it arrives a handful of times a day, and fireside_config writes
+ * flash only when something actually changed.
+ */
+#define SERVICES_MAX 3072
+
+static char  s_services_topic[80] = {0};
+static char *s_svc_buf   = NULL;   /* PSRAM, SERVICES_MAX */
+static int   s_svc_total = -1;     /* length being assembled; -1 = none */
+
+/* Implemented in main/actions.c: re-reads the Peregrine settings from
+ * fireside_config into the voice client and shows/hides the TALK button.
+ * Caller holds the LVGL lock. */
+extern void peregrine_services_changed(void);
+
+static void apply_services(const char *payload, int len) {
+    cJSON *doc = NULL;
+    if (len > 0) {
+        doc = cJSON_ParseWithLength(payload, len);
+        if (!doc) {
+            ESP_LOGW(TAG, "services: JSON parse error — keeping current config");
+            return;
+        }
+    }
+
+    const char *url = "";
+    const char *ca  = "";
+    const cJSON *pg = doc ? cJSON_GetObjectItemCaseSensitive(doc, "peregrine") : NULL;
+    if (cJSON_IsObject(pg)) {
+        const cJSON *u = cJSON_GetObjectItemCaseSensitive(pg, "url");
+        const cJSON *c = cJSON_GetObjectItemCaseSensitive(pg, "ca");
+        if (cJSON_IsString(u) && u->valuestring) url = u->valuestring;
+        if (cJSON_IsString(c) && c->valuestring) ca  = c->valuestring;
+    }
+
+    /* Every services message, including one that changes nothing — an
+     * empty `{}` from a Headwaters without Peregrine set up is otherwise
+     * invisible. The CA's length only, never its contents. */
+    ESP_LOGI(TAG, "services received: peregrine %s, CA %u B",
+             url[0] ? url : "<none>", (unsigned)strlen(ca));
+
+    bool changed = false;
+    esp_err_t err = fireside_config_set_peregrine(url, ca, &changed);
+    cJSON_Delete(doc);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "services: failed to store Peregrine config: %s",
+                 esp_err_to_name(err));
+        return;
+    }
+    if (changed) {
+        lvgl_port_lock(0);
+        peregrine_services_changed();
+        lvgl_port_unlock();
+    }
+}
+
+/* Returns true when the event belonged to the services topic (consumed). */
+static bool services_fragment(esp_mqtt_event_handle_t e) {
+    if (e->current_data_offset == 0) {
+        s_svc_total = -1;
+        size_t tlen = strlen(s_services_topic);
+        if (!tlen || e->topic_len != (int)tlen ||
+            strncmp(e->topic, s_services_topic, tlen) != 0) {
+            return false;
+        }
+        if (e->total_data_len >= SERVICES_MAX) {
+            ESP_LOGE(TAG, "services payload is %d B, over %d — dropped. Use a "
+                          "2048-bit RSA or an EC CA for Peregrine.",
+                     e->total_data_len, SERVICES_MAX - 1);
+            return true;
+        }
+        if (!s_svc_buf) {
+            s_svc_buf = heap_caps_malloc(SERVICES_MAX,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        if (!s_svc_buf) {
+            ESP_LOGE(TAG, "services: out of memory");
+            return true;
+        }
+        s_svc_total = e->total_data_len;
+    } else if (s_svc_total < 0) {
+        return false;   /* continuation of some other fragmented message */
+    }
+
+    if (e->current_data_offset + e->data_len > s_svc_total) {
+        s_svc_total = -1;
+        return true;
+    }
+    memcpy(s_svc_buf + e->current_data_offset, e->data, e->data_len);
+    if (e->current_data_offset + e->data_len == s_svc_total) {
+        int n = s_svc_total;
+        s_svc_total = -1;
+        s_svc_buf[n] = '\0';
+        apply_services(s_svc_buf, n);
+    }
+    return true;
+}
+
 /* --- MQTT event handler (runs in MQTT task context) --- */
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
@@ -269,6 +384,11 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         esp_mqtt_client_subscribe(s_client, "local/picket/+/inputs", 0);
         esp_mqtt_client_subscribe(s_client, "local/discovery/trigger", 0);
         esp_mqtt_client_subscribe(s_client, "local/ota/trigger", 0);
+        /* Retained per-device config from Headwaters — Peregrine's URL + CA.
+         * QoS 1 like Headwaters publishes it: losing it means no voice. */
+        if (s_services_topic[0]) {
+            esp_mqtt_client_subscribe(s_client, s_services_topic, 1);
+        }
         ESP_LOGI(TAG, "Subscribed to all topics");
 
         lvgl_port_lock(0);
@@ -317,6 +437,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         }
         s_session_start_us = 0;
         s_connected = false;
+        s_svc_total = -1;   /* a half-assembled services payload is gone */
         if (s_state_cb) s_state_cb(false);
         lvgl_port_lock(0);
         set_var_mqtt_connected(false);
@@ -324,6 +445,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         break;
 
     case MQTT_EVENT_DATA: {
+        if (services_fragment(event)) break;
+
         /* Skip fragmented messages */
         if (event->current_data_offset != 0 ||
             event->data_len != event->total_data_len) {
@@ -584,6 +707,15 @@ static void mqtt_connect_locked(bool force) {
     snprintf(s_lwt_topic, sizeof(s_lwt_topic),
              "local/fireside/%02x%02x%02x%02x%02x%02x/status",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    /* Same hostname discovery advertises and Headwaters stores on the
+     * module record, so this is the topic Headwaters publishes to. */
+    {
+        char host[16];
+        mqtt_client_hostname(host, sizeof(host));
+        snprintf(s_services_topic, sizeof(s_services_topic),
+                 "local/config/fireside/%s/services", host);
+    }
 
     ESP_LOGI(TAG, "Connecting to %s as %s (client_id=%s)...",
              uri, s_username, client_id);
